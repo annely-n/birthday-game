@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>С Днём Рождения, Илюша! 🎂</title>
+<style>
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  background:#18141f;
+  display:flex;
+  align-items:flex-start;
+  justify-content:center;
+  gap:14px;
+  min-height:100vh;
+  padding:16px;
+  font-family:system-ui, sans-serif;
+}
+#c { display:block; flex-shrink:0; border-radius:6px; border:2px solid #333; }
+#sidebar {
+  width:200px;
+  flex-shrink:0;
+  margin-top:4px;
+  background:rgba(20,16,28,0.9);
+  border:1px solid #3a3050;
+  border-radius:8px;
+  padding:14px;
+  color:#ccc;
+  font-size:12px;
+}
+#sidebar h2 { color:#ffd700; font-size:13px; margin-bottom:10px; border-bottom:1px solid #333; padding-bottom:6px; }
+#checklist  { line-height:2; }
+#counter    { margin-top:10px; padding-top:8px; border-top:1px solid #333; color:#888; font-size:11px; }
+#hint       { margin-top:12px; padding-top:10px; border-top:1px solid #333; color:#555; font-size:10px; line-height:1.9; }
+#dialog {
+  position:fixed; bottom:24px; left:50%; transform:translateX(-50%);
+  background:rgba(12,10,22,0.96); color:#fff;
+  padding:12px 24px; border-radius:12px;
+  font-size:14px; display:none; text-align:center;
+  max-width:660px; border:2px solid #ffd700;
+  z-index:50; pointer-events:none;
+}
+#celebration {
+  position:fixed; top:0; left:0; width:100%; height:100%;
+  background:linear-gradient(135deg,#12004a,#001a4a);
+  display:none; flex-direction:column;
+  justify-content:center; align-items:center;
+  z-index:100; text-align:center; padding:30px;
+}
+#celebration h1 {
+  color:#ffd700; font-size:clamp(28px,5vw,56px);
+  text-shadow:0 0 40px #ff9f43;
+  animation:pulse 1.5s ease-in-out infinite;
+  margin-bottom:20px;
+}
+#celebration .line { color:#fff; font-size:clamp(14px,2.5vw,22px); margin:8px 0; }
+#celebration .sig  { color:#ffd700; font-size:clamp(12px,2vw,18px); margin-top:28px; line-height:1.8; }
+@keyframes pulse { 0%,100%{transform:scale(1)} 50%{transform:scale(1.07)} }
+#confetti-canvas { position:absolute; top:0; left:0; width:100%; height:100%; pointer-events:none; }
+</style>
+</head>
+<body>
+
+<canvas id="c" width="880" height="680"></canvas>
+
+<div id="sidebar">
+  <h2>🗺️ Задание Илюши</h2>
+  <div id="checklist"></div>
+  <div id="counter"></div>
+  <div id="hint">
+    🕹 WASD / Стрелки: Ходить<br>
+    🔍 E / Пробел: Изучить<br>
+    🖱 Клик тоже работает!<br><br>
+    ✨ Найди все предметы —<br>
+    и узнаешь где подарок 🎁
+  </div>
+</div>
+
+<div id="dialog"></div>
+
+<div id="celebration">
+  <canvas id="confetti-canvas"></canvas>
+  <h1>🎂 С Днём Рождения, Илюша! 🎂</h1>
+  <div class="line">Твой подарок ждёт тебя в шкафу! ❤️</div>
+  <div class="line">Ты лучший муж и папа на свете!</div>
+  <div class="sig">— С любовью навсегда,<br>Аннели 💕, Мишель 👶 и Коко 🐱 —</div>
+</div>
+
+<script>
+'use strict';
+
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+const W = canvas.width, H = canvas.height;
+
+// ═══════════════════════════════════════════════════════════
+// ISOMETRIC PROJECTION
+// 1 grid unit ≈ 50 cm.  Camera: top-down from NW.
+// ═══════════════════════════════════════════════════════════
+const TW = 40;   // tile width  (gx+1 → screen +TW/2 on x, +TH/2 on y)
+const TH = 20;   // tile height
+const WH = 52;   // wall height in screen pixels
+const OX = 440;  // screen origin x at grid (0,0)
+const OY = 130;  // screen origin y at grid (0,0)
+
+function g2s(gx, gy) {
+  return {
+    x: OX + (gx - gy) * (TW / 2),
+    y: OY + (gx + gy) * (TH / 2),
+  };
+}
+
+// ═══════════════════════════════════════════════════════════
+// ROOM DATA
+// Layout (each unit ≈ 50cm):
+//
+//  gx →  0  2    4  6           13
+//  gy  0    [BAT][COR][LIVING ROOM   ]
+//  ↓   5 [KIT  ][COR][LIVING ROOM   ]
+//      8 [KIT  ]    [BEDROOM        ]
+//     10 [KIT  ]    [BEDROOM        ]
+//     14 [KIT  ]    [BEDROOM        ]
+//
+//  Connections:  front door → CORRIDOR (top of corridor)
+//                CORRIDOR west wall: door 1 → BATHROOM (gy 1–4)
+//                CORRIDOR west wall: door 2 → KITCHEN  (gy 6–9)
+//                CORRIDOR east wall: door  → LIVING ROOM (gy 2–7)
+//                LIVING ROOM south → BEDROOM
+// ═══════════════════════════════════════════════════════════
+const ROOMS = [
+  {
+    id:'bathroom',   name:'Ванная',
+    gx:2,  gy:0,  gw:2, gh:5,
+    floor:'#d0e6ed',
+    wallN:'#8cb4c4',
+    wallW:'#6898ac',
+  },
+  {
+    id:'kitchen',    name:'Кухня',
+    gx:0,  gy:5,  gw:4, gh:5,
+    floor:'#f4eedd',
+    wallN:'#d8cc9a',
+    wallW:'#c4b882',
+  },
+  {
+    id:'corridor',   name:'Коридор',
+    gx:4,  gy:0,  gw:2, gh:10,
+    floor:'#f2ebd6',
+    wallN:'#d0b87a',
+    wallW:'#b89c5c',
+  },
+  {
+    id:'livingroom', name:'Гостиная',
+    gx:6,  gy:0,  gw:7, gh:8,
+    floor:'#e6ddd2',
+    wallN:'#c2b2a0',
+    wallW:'#a89688',
+  },
+  {
+    id:'bedroom',    name:'Спальня',
+    gx:6,  gy:8,  gw:7, gh:6,
+    floor:'#eedbd0',
+    wallN:'#ccb098',
+    wallW:'#b49880',
+  },
+];
+
+// ═══════════════════════════════════════════════════════════
+// DOOR OPENINGS
+// Painted on top of walls to show passages between rooms.
+// axis:'x' → gap in a left-face wall at gx=at, gy=from..to
+// axis:'y' → gap in a top-face wall at gy=at, gx=from..to
+// ═══════════════════════════════════════════════════════════
+const DOORS = [
+  // Front door  (north wall of corridor, exterior)
+  { axis:'y', at:0,  from:4.3, to:5.7,  color:'#c8a860' },
+  // Corridor → Bathroom  (west wall of corridor, gy 1–4)
+  { axis:'x', at:4,  from:1,   to:4,    color:'#e8d8b0' },
+  // Corridor → Kitchen   (west wall of corridor, gy 6–9)
+  { axis:'x', at:4,  from:6,   to:9,    color:'#e4cebc' },
+  // Corridor → Living Room (east wall of corridor, gy 2–7)
+  { axis:'x', at:6,  from:2,   to:7,    color:'#ddd4c4' },
+  // Living Room → Bedroom  (north wall of bedroom, gx 8–12)
+  { axis:'y', at:8,  from:8,   to:12,   color:'#e0d4bc' },
+];
+
+// ═══════════════════════════════════════════════════════════
+// INTERACTIVE OBJECTS
+// Each is an isometric box: grid footprint (gx,gy,gw,gd)
+// + visual height h3 (in screen px).
+// ═══════════════════════════════════════════════════════════
+const OBJECTS = [
+  // ── CORRIDOR (gx 4–6, gy 0–10) ──────────────────────────
+  { id:'coathooks',  room:'corridor',   gx:4.1, gy:0.3, gw:1.6,gd:0.4,h3:38,
+    cT:'#5a4020', cL:'#3a2810', cR:'#4a3418',
+    emoji:'🧥', label:'Вешалка для одежды',
+    react:'Столько курток... одна из них точно Илюшина 🧥', checked:false },
+  { id:'winefridge', room:'corridor',   gx:4.1, gy:8.0, gw:1.6,gd:0.9,h3:50,
+    cT:'#c8d8e0', cL:'#6090a8', cR:'#80aac0',
+    emoji:'🍷', label:'Винный холодильник',
+    react:'Хм, это не то место где спрятан подарок 🍷', checked:false },
+
+  // ── KITCHEN (gx 0–4, gy 5–10) ───────────────────────────
+  { id:'fridge',     room:'kitchen',    gx:0.1, gy:5.3, gw:1.2,gd:1.0,h3:56,
+    cT:'#e0e8e8', cL:'#9090a0', cR:'#b0b8b8',
+    emoji:'🥗', label:'Холодильник',
+    react:'Магниты с фотками... какие воспоминания ❤️', checked:false },
+  { id:'coffeemachine',room:'kitchen',  gx:0.1, gy:7.0, gw:0.9,gd:0.7,h3:32,
+    cT:'#282828', cL:'#181818', cR:'#202020',
+    emoji:'☕', label:'Кофемашина',
+    react:'Кофе? Нет, сначала ищи подарок ☕', checked:false },
+  { id:'thermomix',  room:'kitchen',    gx:0.1, gy:8.0, gw:0.8,gd:0.8,h3:30,
+    cT:'#d0d0d0', cL:'#888', cR:'#aaa',
+    emoji:'🍲', label:'Термомикс',
+    react:'Борщ тут не спрятан 🍲', checked:false },
+  { id:'pots',       room:'kitchen',    gx:1.2, gy:6.5, gw:1.5,gd:0.5,h3:22,
+    cT:'#607080', cL:'#3a4850', cR:'#4a5860',
+    emoji:'🍳', label:'Кастрюли',
+    react:'Загляни в каждую кастрюлю... пусто 🍳', checked:false },
+  { id:'alcoholshelf',room:'kitchen',   gx:2.9, gy:5.3, gw:1.0,gd:2.5,h3:60,
+    cT:'#8B6914', cL:'#5a4010', cR:'#6a5020',
+    emoji:'🥃', label:'Полка с напитками',
+    react:'Вот это коллекция! Но не сегодня 🥃', checked:false },
+
+  // ── LIVING ROOM (gx 6–13, gy 0–8) ──────────────────────
+  { id:'sofa',       room:'livingroom', gx:6.3, gy:0.4, gw:3.8,gd:1.5,h3:34,
+    cT:'#2a5038', cL:'#1a3424', cR:'#22402e',
+    emoji:'🛋️', label:'Диван',
+    react:'Коко тут уже поспала, подарка нет 🐱', checked:false },
+  { id:'tv',         room:'livingroom', gx:12.0,gy:0.3, gw:0.8,gd:0.3,h3:42,
+    cT:'#111', cL:'#0a0a0a', cR:'#181818',
+    emoji:'📺', label:'Телевизор',
+    react:'Ничего интересного, кроме тебя 📺', checked:false },
+  { id:'diningtable',room:'livingroom', gx:9.0, gy:3.0, gw:2.0,gd:2.0,h3:20,
+    cT:'#b8906a', cL:'#7a5a3a', cR:'#9a7050',
+    emoji:'☕', label:'Обеденный стол',
+    react:'За этим столом мы завтракаем каждое утро ☕', checked:false },
+  { id:'bouncer',    room:'livingroom', gx:8.0, gy:4.5, gw:1.2,gd:1.0,h3:18,
+    cT:'#90a8b0', cL:'#607880', cR:'#788a90',
+    emoji:'👶', label:'Стульчик Мишель',
+    react:'Мишенька тут сидела совсем недавно 👶', checked:false },
+  { id:'kallax',     room:'livingroom', gx:6.3, gy:6.5, gw:3.0,gd:0.7,h3:50,
+    cT:'#e8e0d0', cL:'#a89878', cR:'#c0b090',
+    emoji:'📚', label:'Стеллаж',
+    react:'Много всего, но не то что ищешь 📚', checked:false },
+
+  // ── BEDROOM (gx 6–13, gy 8–14) ──────────────────────────
+  { id:'bed',        room:'bedroom',    gx:6.2, gy:8.4, gw:3.0,gd:2.8,h3:28,
+    cT:'#d4a8b0', cL:'#8a6070', cR:'#a87888',
+    emoji:'🛏️', label:'Кровать',
+    react:'Мягко... но подарок не здесь 🛏️', checked:false },
+  { id:'nightstand', room:'bedroom',    gx:9.4, gy:8.4, gw:0.8,gd:0.8,h3:24,
+    cT:'#c0a070', cL:'#806040', cR:'#a07850',
+    emoji:'🌙', label:'Тумбочка',
+    react:'Пусто. Почти 🌙', checked:false },
+  { id:'wardrobe',   room:'bedroom',    gx:12.0,gy:8.5, gw:0.8,gd:4.0,h3:68,
+    cT:'#5a3a1a', cL:'#3a2210', cR:'#4a2e14',
+    emoji:'🚪', label:'Шкаф',
+    react:'', checked:false, isFinal:true },
+
+  // ── BATHROOM (gx 2–4, gy 0–5) ───────────────────────────
+  { id:'shower',     room:'bathroom',   gx:2.1, gy:0.3, gw:1.8,gd:2.2,h3:55,
+    cT:'#d8eef4', cL:'#8ab0c0', cR:'#aaced8',
+    emoji:'🚿', label:'Душевая кабина',
+    react:'Чисто! Но пусто 🚿', checked:false },
+  { id:'sink',       room:'bathroom',   gx:2.1, gy:3.0, gw:1.8,gd:1.0,h3:30,
+    cT:'#e8f0f2', cL:'#90aaae', cR:'#b0cace',
+    emoji:'🪥', label:'Умывальник',
+    react:'Твоя зубная щётка на месте 🪥', checked:false },
+];
+
+const FINAL_OBJ   = OBJECTS.find(o => o.isFinal);
+const NORMAL_OBJS = OBJECTS.filter(o => !o.isFinal);
+
+// ═══════════════════════════════════════════════════════════
+// CHARACTERS
+// Position in grid coords (gx, gy = centre of sprite)
+// ═══════════════════════════════════════════════════════════
+const ilya = {
+  id:'ilya', name:'Илья ⭐', gx:5.0, gy:5.0,
+  speed:0.06, facing:'down',
+};
+const NPCS = [
+  {
+    id:'annely', name:'Аннели 💕',
+    gx:9.0, gy:4.0, speed:0.018, facing:'down',
+    targetGx:9.0, targetGy:4.0,
+    moveTimer:0, moveInterval:140,
+    rooms:['livingroom','kitchen'],
+    dialogues:[
+      'С днём рождения, любимый! ❤️',
+      'Я тебя очень люблю, Илюша! 🥰',
+      'Загляни во все уголки квартиры... 😊',
+      'Ты лучший муж и папа! 💕',
+    ], dIdx:0,
+  },
+  {
+    id:'michelle', name:'Мишель 👶',
+    gx:8.0, gy:5.5, speed:0.006, facing:'down',
+    targetGx:8.0, targetGy:5.5,
+    moveTimer:0, moveInterval:280,
+    rooms:['livingroom'],
+    dialogues:['Агу! 👶','Дааааа! 🍼','*смеётся* 😂','Дада! 👶😍'],
+    dIdx:0,
+  },
+  {
+    id:'coco', name:'Коко 🐱',
+    gx:9.0, gy:10.5, speed:0.03, facing:'right',
+    targetGx:9.0, targetGy:10.5,
+    moveTimer:0, moveInterval:160,
+    rooms:['bedroom','livingroom','kitchen','corridor'],
+    dialogues:['Мяу~ 🐱','Мррр... *мурлычет*','Мяу? Мяяяу. 😸','*смотрит не отрываясь* 🙀'],
+    dIdx:0,
+  },
+];
+
+// ═══════════════════════════════════════════════════════════
+// GAME STATE
+// ═══════════════════════════════════════════════════════════
+let gameState = 'start';
+let gameOver  = false;
+const keys    = {};
+
+// ═══════════════════════════════════════════════════════════
+// INPUT
+// ═══════════════════════════════════════════════════════════
+window.addEventListener('keydown', e => {
+  if (gameState === 'start') { gameState = 'playing'; return; }
+  keys[e.key] = true;
+  if (['ArrowLeft','ArrowRight','ArrowUp','ArrowDown'].includes(e.key)) e.preventDefault();
+  if (!e.repeat && (e.key==='e'||e.key==='E'||e.key===' ')) tryInteract();
+});
+window.addEventListener('keyup', e => { delete keys[e.key]; });
+canvas.addEventListener('click', e => {
+  if (gameState === 'start') { gameState = 'playing'; return; }
+  const r = canvas.getBoundingClientRect();
+  tryInteract(
+    (e.clientX - r.left) * (W / r.width),
+    (e.clientY - r.top)  * (H / r.height)
+  );
+});
+
+// ═══════════════════════════════════════════════════════════
+// DIALOG
+// ═══════════════════════════════════════════════════════════
+const dialogEl = document.getElementById('dialog');
+let dialogTimer = null;
+function showDialog(msg, ms=4200) {
+  dialogEl.textContent = msg;
+  dialogEl.style.display = 'block';
+  clearTimeout(dialogTimer);
+  dialogTimer = setTimeout(() => { dialogEl.style.display='none'; }, ms);
+}
+
+// ═══════════════════════════════════════════════════════════
+// CHECKLIST UI
+// ═══════════════════════════════════════════════════════════
+function updateUI() {
+  const done  = NORMAL_OBJS.filter(o=>o.checked).length;
+  const total = NORMAL_OBJS.length;
+  document.getElementById('checklist').innerHTML =
+    NORMAL_OBJS.map(o =>
+      `<div style="color:${o.checked?'#7dff7d':'#888'}">${o.checked?'✅':'⬜'} ${o.emoji} ${o.label}</div>`
+    ).join('');
+  const all = done===total;
+  document.getElementById('counter').innerHTML =
+    `Найдено: <strong>${done}&thinsp;/&thinsp;${total}</strong>` +
+    (all ? '<br>🎁 <span style="color:#ffd700">Иди в спальню!</span>' : '');
+}
+
+// ═══════════════════════════════════════════════════════════
+// GRID DISTANCE
+// ═══════════════════════════════════════════════════════════
+function gdist(ax,ay,bx,by) { return Math.hypot(ax-bx, ay-by); }
+const REACH = 1.8; // grid units
+
+// ═══════════════════════════════════════════════════════════
+// INTERACTION
+// ═══════════════════════════════════════════════════════════
+function tryInteract(sx, sy) {
+  if (gameOver) return;
+  const px = ilya.gx, py = ilya.gy;
+
+  // find closest object or NPC in reach
+  let best=null, bestD=REACH;
+  for (const obj of OBJECTS) {
+    const d = gdist(px,py, obj.gx+obj.gw/2, obj.gy+obj.gd/2);
+    if (d<bestD) { bestD=d; best={type:'obj',it:obj}; }
+  }
+  for (const npc of NPCS) {
+    const d = gdist(px,py, npc.gx, npc.gy);
+    if (d<bestD) { bestD=d; best={type:'npc',it:npc}; }
+  }
+
+  if (!best) { showDialog('Подойди ближе и нажми E! 💬', 1800); return; }
+  const {type, it} = best;
+
+  if (type==='npc') {
+    showDialog(`${it.name}: ${it.dialogues[it.dIdx%it.dialogues.length]}`, 4000);
+    it.dIdx++;
+    return;
+  }
+  if (it.isFinal) {
+    if (!NORMAL_OBJS.every(o=>o.checked)) {
+      showDialog('🔒 Сначала найди все предметы в квартире!', 2800);
+      return;
+    }
+    gameOver=true; it.checked=true; updateUI();
+    showDialog('✨ Открывается...', 1200);
+    setTimeout(startCelebration, 1400);
+    return;
+  }
+  const wasNew = !it.checked;
+  it.checked = true;
+  showDialog(`${it.emoji} ${it.label}: ${it.react}`, 4200);
+  updateUI();
+  if (wasNew && NORMAL_OBJS.every(o=>o.checked)) {
+    setTimeout(()=>showDialog('✨ Всё найдено! Иди в спальню за подарком! ✨', 4200), 4400);
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// MOVEMENT
+// ═══════════════════════════════════════════════════════════
+// Returns true if grid point (gx,gy) is inside any room
+function inRoom(gx, gy) {
+  return ROOMS.some(r =>
+    gx >= r.gx && gx <= r.gx+r.gw &&
+    gy >= r.gy && gy <= r.gy+r.gh
+  );
+}
+
+function movePlayer() {
+  let dx=0, dy=0;
+  if (keys['ArrowLeft'] ||keys['a']||keys['A']) dx-=1;
+  if (keys['ArrowRight']||keys['d']||keys['D']) dx+=1;
+  if (keys['ArrowUp']   ||keys['w']||keys['W']) dy-=1;
+  if (keys['ArrowDown'] ||keys['s']||keys['S']) dy+=1;
+  if (dx&&dy){dx*=0.707;dy*=0.707;}
+  if     (dx<0) ilya.facing='left';
+  else if(dx>0) ilya.facing='right';
+  else if(dy<0) ilya.facing='up';
+  else if(dy>0) ilya.facing='down';
+  const nx = ilya.gx + dx*ilya.speed;
+  const ny = ilya.gy + dy*ilya.speed;
+  if (inRoom(nx, ilya.gy)) ilya.gx = nx;
+  if (inRoom(ilya.gx, ny)) ilya.gy = ny;
+}
+
+function moveNPCs() {
+  for (const npc of NPCS) {
+    npc.moveTimer++;
+    if (npc.moveTimer >= npc.moveInterval) {
+      npc.moveTimer=0;
+      npc.moveInterval=80+Math.floor(Math.random()*180);
+      const allowed = ROOMS.filter(r=>npc.rooms.includes(r.id));
+      const room    = allowed[Math.floor(Math.random()*allowed.length)];
+      npc.targetGx  = room.gx+1+Math.random()*(room.gw-2);
+      npc.targetGy  = room.gy+1+Math.random()*(room.gh-2);
+    }
+    const ddx=npc.targetGx-npc.gx, ddy=npc.targetGy-npc.gy;
+    const d=Math.hypot(ddx,ddy);
+    if (d>0.05) {
+      npc.gx += (ddx/d)*npc.speed;
+      npc.gy += (ddy/d)*npc.speed;
+      if (npc.id==='coco') npc.facing = ddx<0?'left':'right';
+      else npc.facing = Math.abs(ddx)>Math.abs(ddy)?(ddx<0?'left':'right'):(ddy<0?'up':'down');
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW HELPERS
+// ═══════════════════════════════════════════════════════════
+function poly(pts, fill, stroke, lw) {
+  ctx.beginPath();
+  ctx.moveTo(pts[0].x, pts[0].y);
+  for (let i=1;i<pts.length;i++) ctx.lineTo(pts[i].x, pts[i].y);
+  ctx.closePath();
+  if (fill)   { ctx.fillStyle=fill;    ctx.fill();   }
+  if (stroke) { ctx.strokeStyle=stroke; ctx.lineWidth=lw||1; ctx.stroke(); }
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW ROOM
+// ═══════════════════════════════════════════════════════════
+function drawRoom(r) {
+  const {gx,gy,gw,gh}=r;
+  const A=g2s(gx,   gy);
+  const B=g2s(gx+gw,gy);
+  const C=g2s(gx+gw,gy+gh);
+  const D=g2s(gx,   gy+gh);
+  const E='rgba(0,0,0,0.18)';
+
+  // North wall (top-right face — lit)
+  poly([{x:A.x,y:A.y-WH},{x:B.x,y:B.y-WH},{x:B.x,y:B.y},{x:A.x,y:A.y}], r.wallN, E);
+  // West wall (top-left face — shadow)
+  poly([{x:A.x,y:A.y-WH},{x:D.x,y:D.y-WH},{x:D.x,y:D.y},{x:A.x,y:A.y}], r.wallW, E);
+
+  // Wall top edge highlights
+  ctx.strokeStyle='rgba(255,255,255,0.18)';
+  ctx.lineWidth=1.2;
+  ctx.beginPath();
+  ctx.moveTo(A.x,A.y-WH); ctx.lineTo(B.x,B.y-WH);
+  ctx.moveTo(A.x,A.y-WH); ctx.lineTo(D.x,D.y-WH);
+  ctx.stroke();
+
+  // Floor
+  poly([A,B,C,D], r.floor, 'rgba(0,0,0,0.08)');
+
+  // Floor tile grid
+  ctx.strokeStyle='rgba(0,0,0,0.05)';
+  ctx.lineWidth=0.5;
+  for(let row=1;row<gh;row++){
+    const p1=g2s(gx,gy+row),p2=g2s(gx+gw,gy+row);
+    ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();
+  }
+  for(let col=1;col<gw;col++){
+    const p1=g2s(gx+col,gy),p2=g2s(gx+col,gy+gh);
+    ctx.beginPath();ctx.moveTo(p1.x,p1.y);ctx.lineTo(p2.x,p2.y);ctx.stroke();
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW DOOR OPENING
+// Paints over a wall segment with a warm door colour
+// ═══════════════════════════════════════════════════════════
+function drawDoor(d) {
+  let A, B;
+  if (d.axis==='x') {
+    A=g2s(d.at, d.from); B=g2s(d.at, d.to);
+  } else {
+    A=g2s(d.from, d.at); B=g2s(d.to,  d.at);
+  }
+  poly([{x:A.x,y:A.y-WH},{x:B.x,y:B.y-WH},{x:B.x,y:B.y},{x:A.x,y:A.y}],
+    d.color, 'rgba(0,0,0,0.1)');
+  // Door frame lines
+  ctx.strokeStyle='rgba(140,100,50,0.4)';
+  ctx.lineWidth=1;
+  ctx.beginPath();
+  ctx.moveTo(A.x,A.y); ctx.lineTo(A.x,A.y-WH*0.9);
+  ctx.moveTo(B.x,B.y); ctx.lineTo(B.x,B.y-WH*0.9);
+  ctx.stroke();
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW ISO BOX (furniture)
+// gx,gy = grid origin of footprint; gw,gd = footprint size
+// h3 = height in screen px
+// ═══════════════════════════════════════════════════════════
+function drawIsoBox(gx, gy, gw, gd, h3, cT, cL, cR, glowColor) {
+  // 4 base corners
+  const A=g2s(gx,   gy);
+  const B=g2s(gx+gw,gy);
+  const C=g2s(gx+gw,gy+gd);
+  const D=g2s(gx,   gy+gd);
+  const E='rgba(0,0,0,0.25)';
+
+  if (glowColor) {
+    ctx.save();
+    ctx.shadowColor=glowColor;
+    ctx.shadowBlur=18;
+  }
+  // Left face (A→D)
+  poly([{x:A.x,y:A.y-h3},{x:D.x,y:D.y-h3},{x:D.x,y:D.y},{x:A.x,y:A.y}], cL, E);
+  // Right face (A→B)
+  poly([{x:A.x,y:A.y-h3},{x:B.x,y:B.y-h3},{x:B.x,y:B.y},{x:A.x,y:A.y}], cR, E);
+  // Top face
+  poly([{x:A.x,y:A.y-h3},{x:B.x,y:B.y-h3},{x:C.x,y:C.y-h3},{x:D.x,y:D.y-h3}], cT, E);
+  if (glowColor) ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW OBJECTS
+// ═══════════════════════════════════════════════════════════
+function drawObjects(t) {
+  const allDone = NORMAL_OBJS.every(o=>o.checked);
+
+  // Sort objects by gx+gy (painter's order)
+  const sorted = [...OBJECTS].sort((a,b)=>(a.gx+a.gy)-(b.gx+b.gy));
+
+  for (const obj of sorted) {
+    const isFinal  = obj.isFinal;
+    const glowing  = isFinal && allDone && !gameOver;
+    const unchecked= !obj.checked && !isFinal;
+    const near     = gdist(ilya.gx,ilya.gy, obj.gx+obj.gw/2, obj.gy+obj.gd/2) < REACH*1.3;
+
+    // Pulse glow on unchecked objects
+    let glow=null;
+    if (glowing) {
+      glow='#ffd700';
+    } else if (unchecked && near) {
+      glow='#ffe090';
+    }
+
+    let cT=obj.cT, cL=obj.cL, cR=obj.cR;
+    if (obj.checked && !isFinal) {
+      // Desaturate checked objects slightly
+      cT=obj.cT+'cc'; cL=obj.cL+'cc'; cR=obj.cR+'cc';
+    }
+    if (glowing) { cT='#ffe060'; cL='#c8a820'; cR='#e0c040'; }
+
+    drawIsoBox(obj.gx,obj.gy,obj.gw,obj.gd,obj.h3, cT,cL,cR, glow);
+
+    // Emoji on top face
+    const top = g2s(obj.gx+obj.gw/2, obj.gy+obj.gd/2);
+    ctx.font='13px serif';
+    ctx.textAlign='center';
+    ctx.fillStyle='rgba(0,0,0,0.7)';
+    ctx.fillText(obj.emoji, top.x, top.y-obj.h3+6);
+
+    // Checked tick
+    if (obj.checked && !isFinal) {
+      ctx.fillStyle='rgba(100,255,100,0.7)';
+      ctx.font='10px serif';
+      ctx.fillText('✓', top.x+8, top.y-obj.h3-2);
+    }
+
+    // [E] prompt when nearby
+    if (!gameOver && gdist(ilya.gx,ilya.gy, obj.gx+obj.gw/2, obj.gy+obj.gd/2)<REACH) {
+      ctx.fillStyle='#ffd700';
+      ctx.font='bold 10px system-ui';
+      ctx.fillText('[E]', top.x, top.y-obj.h3-8);
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// DRAW CHARACTER SPRITES (isometric style)
+// ═══════════════════════════════════════════════════════════
+function drawSpriteIlya(sx, sy, facing, t) {
+  ctx.save();
+  if (facing==='left') { ctx.translate(sx,0); ctx.scale(-1,1); ctx.translate(-sx,0); }
+
+  // Shadow
+  ctx.fillStyle='rgba(0,0,0,0.18)';
+  ctx.beginPath(); ctx.ellipse(sx,sy+2,10,5,0,0,Math.PI*2); ctx.fill();
+  // White sneakers
+  ctx.fillStyle='#f0f0f0';
+  ctx.fillRect(sx-9,sy-4,8,5);
+  ctx.fillRect(sx+1, sy-4,8,5);
+  // Black pants
+  ctx.fillStyle='#1a1a1a';
+  ctx.fillRect(sx-8,sy-16,16,13);
+  // Black t-shirt
+  ctx.fillStyle='#222';
+  ctx.fillRect(sx-9,sy-28,18,13);
+  // Arms
+  ctx.fillRect(sx-12,sy-26,4,10);
+  ctx.fillRect(sx+8, sy-26,4,10);
+  // Watch on left wrist
+  ctx.fillStyle='#c8a840';
+  ctx.fillRect(sx-13,sy-18,4,3);
+  // Head (skin)
+  ctx.fillStyle='#f0c898';
+  ctx.beginPath(); ctx.arc(sx,sy-36,10,0,Math.PI*2); ctx.fill();
+  // Blond hair
+  ctx.fillStyle='#d4a840';
+  ctx.beginPath(); ctx.arc(sx,sy-43,9.5,Math.PI,Math.PI*2); ctx.fill();
+  ctx.fillRect(sx-10,sy-44,5,8);
+  ctx.fillRect(sx+5, sy-44,5,8);
+  if (facing!=='up') {
+    const ey=sy-37;
+    ctx.fillStyle='#fff'; ctx.beginPath();
+    ctx.arc(sx-4,ey,2,0,Math.PI*2); ctx.arc(sx+4,ey,2,0,Math.PI*2); ctx.fill();
+    ctx.fillStyle='#1a1020'; ctx.beginPath();
+    ctx.arc(sx-4,ey,1,0,Math.PI*2); ctx.arc(sx+4,ey,1,0,Math.PI*2); ctx.fill();
+    // Sunglasses on chest (small rect)
+    ctx.fillStyle='#2a2a3a';
+    ctx.fillRect(sx-5,sy-24,10,3);
+  }
+  // Gold player ring
+  const a=0.4+0.2*Math.sin(t*0.004);
+  ctx.strokeStyle=`rgba(255,215,0,${a})`;
+  ctx.lineWidth=2;
+  ctx.beginPath(); ctx.ellipse(sx,sy+2,12,6,0,0,Math.PI*2); ctx.stroke();
+  ctx.restore();
+}
+
+function drawSpriteAnnely(sx, sy, facing) {
+  ctx.save();
+  if (facing==='left'){ctx.translate(sx,0);ctx.scale(-1,1);ctx.translate(-sx,0);}
+  ctx.fillStyle='rgba(0,0,0,0.15)';
+  ctx.beginPath();ctx.ellipse(sx,sy+2,9,4,0,0,Math.PI*2);ctx.fill();
+  // Leopard skirt
+  ctx.fillStyle='#c8a050';
+  ctx.beginPath();
+  ctx.moveTo(sx-7,sy-15); ctx.lineTo(sx+7,sy-15);
+  ctx.lineTo(sx+10,sy-1); ctx.lineTo(sx-10,sy-1); ctx.closePath(); ctx.fill();
+  ctx.fillStyle='rgba(40,20,0,0.35)';
+  for(const[dx,dy] of [[-4,-12],[0,-10],[4,-9],[-3,-7],[3,-6]]){
+    ctx.beginPath();ctx.ellipse(sx+dx,sy+dy,1.5,1,0,0,Math.PI*2);ctx.fill();
+  }
+  // Black turtleneck with zebra sleeves
+  ctx.fillStyle='#1a1a1a';
+  ctx.fillRect(sx-7,sy-28,14,14);
+  // Zebra sleeves
+  ctx.fillStyle='#f0f0f0';
+  ctx.fillRect(sx-11,sy-27,4,9);
+  ctx.fillRect(sx+7, sy-27,4,9);
+  ctx.fillStyle='#222';
+  for(let i=0;i<3;i++){
+    ctx.fillRect(sx-11,sy-25+i*3,4,1);
+    ctx.fillRect(sx+7, sy-25+i*3,4,1);
+  }
+  // Head
+  ctx.fillStyle='#f0c898';
+  ctx.beginPath();ctx.arc(sx,sy-36,9,0,Math.PI*2);ctx.fill();
+  // Dark wavy hair
+  ctx.fillStyle='#2a1a08';
+  ctx.beginPath();ctx.arc(sx,sy-43,9,Math.PI,Math.PI*2);ctx.fill();
+  ctx.fillRect(sx-10,sy-44,5,15);
+  ctx.fillRect(sx+5, sy-44,5,15);
+  // Gold A necklace
+  ctx.fillStyle='#d4a020';
+  ctx.beginPath();ctx.arc(sx,sy-20,2,0,Math.PI*2);ctx.fill();
+  if(facing!=='up'){
+    const ey=sy-37;
+    ctx.fillStyle='#fff';ctx.beginPath();
+    ctx.arc(sx-3,ey,2,0,Math.PI*2);ctx.arc(sx+3,ey,2,0,Math.PI*2);ctx.fill();
+    ctx.fillStyle='#1a0820';ctx.beginPath();
+    ctx.arc(sx-3,ey,1,0,Math.PI*2);ctx.arc(sx+3,ey,1,0,Math.PI*2);ctx.fill();
+  }
+  ctx.restore();
+}
+
+function drawSpriteMichelle(sx, sy) {
+  // Tiny baby — big head, small body
+  ctx.fillStyle='rgba(0,0,0,0.12)';
+  ctx.beginPath();ctx.ellipse(sx,sy+1,7,3,0,0,Math.PI*2);ctx.fill();
+  // Beige floral onesie
+  ctx.fillStyle='#e8d8b0';
+  ctx.beginPath();ctx.ellipse(sx,sy-10,6,7,0,0,Math.PI*2);ctx.fill();
+  // Yellow flower dots
+  ctx.fillStyle='#f0c840';
+  for(const[dx,dy]of[[-3,-11],[1,-13],[3,-9],[-1,-8]]){
+    ctx.beginPath();ctx.arc(sx+dx,sy+dy,1,0,Math.PI*2);ctx.fill();
+  }
+  // Grey socks
+  ctx.fillStyle='#9090a0';
+  ctx.fillRect(sx-5,sy-2,4,3);ctx.fillRect(sx+1,sy-2,4,3);
+  // Big round head
+  ctx.fillStyle='#f5d5a8';
+  ctx.beginPath();ctx.arc(sx,sy-22,10,0,Math.PI*2);ctx.fill();
+  // Dark hair tuft
+  ctx.fillStyle='#3a2010';
+  ctx.beginPath();ctx.arc(sx,sy-29,7,Math.PI,Math.PI*2);ctx.fill();
+  // Eyes
+  const ey=sy-23;
+  ctx.fillStyle='#7090b0';ctx.beginPath();
+  ctx.arc(sx-4,ey,2.5,0,Math.PI*2);ctx.arc(sx+4,ey,2.5,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#1a1a2a';ctx.beginPath();
+  ctx.arc(sx-4,ey,1.3,0,Math.PI*2);ctx.arc(sx+4,ey,1.3,0,Math.PI*2);ctx.fill();
+  // Chubby cheeks
+  ctx.fillStyle='rgba(220,100,80,0.18)';
+  ctx.beginPath();ctx.arc(sx-7,ey+3,4,0,Math.PI*2);ctx.arc(sx+7,ey+3,4,0,Math.PI*2);ctx.fill();
+}
+
+function drawSpriteCoco(sx, sy, facing) {
+  ctx.save();
+  if(facing==='left'){ctx.translate(sx,0);ctx.scale(-1,1);ctx.translate(-sx,0);}
+  // Shadow
+  ctx.fillStyle='rgba(0,0,0,0.12)';
+  ctx.beginPath();ctx.ellipse(sx+4,sy+2,12,4,0,0,Math.PI*2);ctx.fill();
+  // Tail
+  ctx.strokeStyle='#d0783a';ctx.lineWidth=4;ctx.lineCap='round';
+  ctx.beginPath();ctx.moveTo(sx+12,sy-6);
+  ctx.bezierCurveTo(sx+22,sy-10,sx+20,sy-24,sx+14,sy-26);ctx.stroke();
+  ctx.strokeStyle='#e89050';ctx.lineWidth=2;
+  ctx.beginPath();ctx.moveTo(sx+12,sy-6);
+  ctx.bezierCurveTo(sx+22,sy-10,sx+20,sy-24,sx+14,sy-26);ctx.stroke();
+  // Body
+  ctx.fillStyle='#d07838';
+  ctx.beginPath();ctx.ellipse(sx+4,sy-10,12,7,0,0,Math.PI*2);ctx.fill();
+  // Tabby stripes
+  ctx.strokeStyle='rgba(120,50,10,0.5)';ctx.lineWidth=1.5;
+  ctx.beginPath();ctx.moveTo(sx+2,sy-4);ctx.lineTo(sx+3,sy-16);
+  ctx.moveTo(sx+7,sy-4);ctx.lineTo(sx+8,sy-16);ctx.stroke();
+  // White belly
+  ctx.fillStyle='#fff5e0';
+  ctx.beginPath();ctx.ellipse(sx+4,sy-9,6,4,0,0,Math.PI*2);ctx.fill();
+  // Head
+  ctx.fillStyle='#d07838';
+  ctx.beginPath();ctx.arc(sx-8,sy-14,9,0,Math.PI*2);ctx.fill();
+  // Ears
+  ctx.fillStyle='#d07838';
+  ctx.beginPath();ctx.moveTo(sx-14,sy-20);ctx.lineTo(sx-10,sy-28);ctx.lineTo(sx-6,sy-20);ctx.fill();
+  ctx.beginPath();ctx.moveTo(sx-6, sy-20);ctx.lineTo(sx-3, sy-26);ctx.lineTo(sx+1, sy-20);ctx.fill();
+  ctx.fillStyle='#ffb0b0';
+  ctx.beginPath();ctx.moveTo(sx-13,sy-21);ctx.lineTo(sx-10,sy-26);ctx.lineTo(sx-7,sy-21);ctx.fill();
+  // Face
+  ctx.fillStyle='#fff5e0';
+  ctx.beginPath();ctx.ellipse(sx-10,sy-12,5,4,0,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#5ab85a';ctx.beginPath();
+  ctx.arc(sx-12,sy-15,2.5,0,Math.PI*2);ctx.arc(sx-6,sy-15,2.5,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#0a0a0a';ctx.beginPath();
+  ctx.arc(sx-12,sy-15,1.2,0,Math.PI*2);ctx.arc(sx-6,sy-15,1.2,0,Math.PI*2);ctx.fill();
+  ctx.fillStyle='#ff8090';ctx.beginPath();
+  ctx.moveTo(sx-10,sy-11);ctx.lineTo(sx-8,sy-11);ctx.lineTo(sx-9,sy-10);ctx.fill();
+  // Whiskers
+  ctx.strokeStyle='rgba(255,255,255,0.75)';ctx.lineWidth=0.7;
+  ctx.beginPath();
+  ctx.moveTo(sx-15,sy-12);ctx.lineTo(sx-9,sy-11);
+  ctx.moveTo(sx-15,sy-10);ctx.lineTo(sx-9,sy-10);
+  ctx.moveTo(sx-3, sy-12);ctx.lineTo(sx-9,sy-11);
+  ctx.moveTo(sx-3, sy-10);ctx.lineTo(sx-9,sy-10);
+  ctx.stroke();
+  // Paws
+  ctx.fillStyle='#d07838';
+  ctx.beginPath();ctx.ellipse(sx-4,sy-2,4,3,0,0,Math.PI*2);ctx.fill();
+  ctx.beginPath();ctx.ellipse(sx+10,sy-2,4,3,0,0,Math.PI*2);ctx.fill();
+  ctx.restore();
+}
+
+function drawNameBadge(name, sx, sy, color) {
+  ctx.font='bold 9px system-ui';
+  ctx.textAlign='center';
+  const tw=ctx.measureText(name).width;
+  const pw=tw+8,ph=13,rx=sx-pw/2,ry=sy-ph;
+  ctx.fillStyle='rgba(0,0,0,0.6)';
+  ctx.beginPath();
+  ctx.roundRect(rx,ry,pw,ph,4);
+  ctx.fill();
+  ctx.fillStyle=color;
+  ctx.fillText(name,sx,sy-3);
+}
+
+function drawCharacters(t) {
+  // All entities sorted by gy (painter's order)
+  const entities = [
+    {type:'ilya',  gy:ilya.gy,  gx:ilya.gx},
+    ...NPCS.map(n=>({type:'npc',npc:n,gy:n.gy,gx:n.gx})),
+  ].sort((a,b)=>a.gy-b.gy);
+
+  for (const e of entities) {
+    if (e.type==='ilya') {
+      const s = g2s(ilya.gx, ilya.gy);
+      drawSpriteIlya(s.x, s.y, ilya.facing, t);
+      drawNameBadge(ilya.name, s.x, s.y-50, '#ffd700');
+    } else {
+      const npc = e.npc;
+      const s = g2s(npc.gx, npc.gy);
+      if (npc.id==='annely')   drawSpriteAnnely(s.x, s.y, npc.facing);
+      else if(npc.id==='michelle') drawSpriteMichelle(s.x, s.y);
+      else if(npc.id==='coco') drawSpriteCoco(s.x, s.y, npc.facing);
+      const nameColor = npc.id==='coco'?'#f0c060':'#ffffff';
+      drawNameBadge(npc.name, s.x, s.y-42, nameColor);
+      if (!gameOver && gdist(ilya.gx,ilya.gy,npc.gx,npc.gy)<REACH) {
+        ctx.fillStyle='#ffd700';ctx.font='bold 10px system-ui';ctx.textAlign='center';
+        ctx.fillText('[E]',s.x,s.y-56);
+      }
+    }
+  }
+}
+
+// ═══════════════════════════════════════════════════════════
+// HUD (room name, progress bar)
+// ═══════════════════════════════════════════════════════════
+function drawHUD() {
+  const room = ROOMS.find(r=>
+    ilya.gx>=r.gx&&ilya.gx<=r.gx+r.gw&&
+    ilya.gy>=r.gy&&ilya.gy<=r.gy+r.gh
+  );
+  if (room) {
+    ctx.fillStyle='rgba(0,0,0,0.55)';ctx.fillRect(8,8,180,26);
+    ctx.fillStyle='#ffd700';ctx.font='bold 13px system-ui';ctx.textAlign='left';
+    ctx.fillText('📍 '+room.name,16,26);
+  }
+  // Mini-map hint
+  const done=NORMAL_OBJS.filter(o=>o.checked).length;
+  const pct=done/NORMAL_OBJS.length;
+  ctx.fillStyle='rgba(0,0,0,0.5)';ctx.fillRect(8,H-40,180,22);
+  ctx.fillStyle='rgba(255,215,0,0.3)';ctx.fillRect(8,H-40,180*pct,22);
+  ctx.fillStyle='#ffd700';ctx.font='11px system-ui';ctx.textAlign='left';
+  ctx.fillText(`Найдено: ${done} / ${NORMAL_OBJS.length}`,14,H-25);
+}
+
+// ═══════════════════════════════════════════════════════════
+// START SCREEN
+// ═══════════════════════════════════════════════════════════
+function pixelTitle(text, x, y, size) {
+  ctx.font = `bold ${size}px monospace`;
+  ctx.textAlign = 'center';
+  // Chunky dark outline (8 directions + extra corners)
+  ctx.fillStyle = '#C86080';
+  const offs = [[-3,0],[3,0],[0,-3],[0,3],[-3,-3],[3,-3],[-3,3],[3,3],[-2,-2],[2,-2],[-2,2],[2,2]];
+  for (const [dx,dy] of offs) ctx.fillText(text, x+dx, y+dy);
+  // Main pink fill
+  ctx.fillStyle = '#E8829A';
+  ctx.fillText(text, x, y);
+  // White shine on upper portion of letters
+  ctx.save();
+  ctx.beginPath(); ctx.rect(0, y - size * 1.05, W, size * 0.42); ctx.clip();
+  ctx.fillStyle = 'rgba(255,255,255,0.40)';
+  ctx.fillText(text, x, y);
+  ctx.restore();
+}
+
+function drawStartScreen(t) {
+  const pulse = 0.5 + 0.5 * Math.sin(t * 0.0025);
+
+  // Warm beige background
+  ctx.fillStyle = '#E8DFD0';
+  ctx.fillRect(0, 0, W, H);
+
+  // Subtle dot pattern
+  ctx.fillStyle = 'rgba(232,130,154,0.15)';
+  for (let px = 24; px < W; px += 36) {
+    for (let py = 24; py < H; py += 36) {
+      ctx.beginPath(); ctx.arc(px, py, 3, 0, Math.PI*2); ctx.fill();
+    }
+  }
+
+  // Cake + hearts
+  ctx.font = '52px serif'; ctx.textAlign = 'center';
+  ctx.fillText('🎂', W/2, 70);
+  ctx.font = '22px serif';
+  ctx.fillText('💕', W/2 - 120, 58);
+  ctx.fillText('💕', W/2 + 120, 58);
+
+  // Pixel-art title (two lines)
+  pixelTitle('С ДНЁМ РОЖДЕНИЯ', W/2, 128, 30);
+  pixelTitle('ИЛЮША!', W/2, 172, 42);
+
+  // Subtitle
+  ctx.font = 'bold 13px monospace'; ctx.textAlign = 'center';
+  ctx.fillStyle = '#a05070';
+  ctx.fillText('Твой подарок спрятан в квартире.', W/2, 210);
+  ctx.fillText('Найди все предметы чтобы его получить!', W/2, 228);
+
+  // Instructions box (warm pink border, light beige fill)
+  const bx = W/2-205, by = 248, bw = 410, bh = 188;
+  ctx.fillStyle = 'rgba(232,130,154,0.10)';
+  ctx.strokeStyle = '#E8829A'; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.roundRect(bx, by, bw, bh, 12); ctx.fill(); ctx.stroke();
+
+  ctx.font = 'bold 12px monospace'; ctx.fillStyle = '#C86080';
+  ctx.fillText('КАК ИГРАТЬ', W/2, by + 22);
+
+  const steps = [
+    ['🕹️','WASD / Стрелки','Двигайся по квартире'],
+    ['🔍','E или Пробел',  'Изучи предметы рядом'],
+    ['📋','Список справа', 'Следи за прогрессом'],
+    ['🎁','Сюрприз в конце','Найди все предметы!'],
+  ];
+  steps.forEach(([ic, key, desc], i) => {
+    const iy = by + 46 + i * 36;
+    ctx.font = '15px serif'; ctx.textAlign = 'left';
+    ctx.fillStyle = '#E8829A'; ctx.fillText(ic, bx + 18, iy + 4);
+    ctx.font = 'bold 11px monospace'; ctx.fillStyle = '#8a3050';
+    ctx.fillText(key, bx + 50, iy);
+    ctx.font = '10px monospace'; ctx.fillStyle = '#b07090';
+    ctx.fillText(desc, bx + 50, iy + 14);
+  });
+  ctx.textAlign = 'center';
+
+  // Chunky pink button
+  const bW = 230, bH = 50, bX = W/2 - 115, bY = by + bh + 22;
+  const sc = 0.97 + 0.03 * pulse;
+  ctx.save();
+  ctx.translate(W/2, bY + bH/2);
+  ctx.scale(sc, sc);
+  ctx.translate(-W/2, -(bY + bH/2));
+  // Shadow
+  ctx.fillStyle = '#C86080';
+  ctx.beginPath(); ctx.roundRect(bX+3, bY+5, bW, bH, 12); ctx.fill();
+  // Face
+  ctx.fillStyle = '#E8829A';
+  ctx.beginPath(); ctx.roundRect(bX, bY, bW, bH, 12); ctx.fill();
+  // Highlight stripe
+  ctx.fillStyle = 'rgba(255,255,255,0.30)';
+  ctx.beginPath(); ctx.roundRect(bX+5, bY+5, bW-10, bH*0.42, 9); ctx.fill();
+  // Label
+  ctx.fillStyle = '#fff'; ctx.font = 'bold 17px monospace';
+  ctx.fillText('▶ НАЧАТЬ ИГРУ', W/2, bY + bH/2 + 6);
+  ctx.restore();
+}
+
+// ═══════════════════════════════════════════════════════════
+// CELEBRATION
+// ═══════════════════════════════════════════════════════════
+function startCelebration() {
+  const el=document.getElementById('celebration');
+  el.style.display='flex';
+  const cc=document.getElementById('confetti-canvas');
+  cc.width=window.innerWidth; cc.height=window.innerHeight;
+  const cx=cc.getContext('2d');
+  const COLORS=['#ffd700','#ff6b6b','#6bceff','#ff9f43','#a29bfe','#fd79a8','#55efc4'];
+  const pieces=Array.from({length:200},()=>({
+    x:Math.random()*cc.width, y:-(Math.random()*cc.height),
+    w:6+Math.random()*10, h:3+Math.random()*6,
+    color:COLORS[Math.floor(Math.random()*COLORS.length)],
+    speed:1.5+Math.random()*3.5, angle:Math.random()*Math.PI*2,
+    spin:(Math.random()-0.5)*0.15, drift:(Math.random()-0.5)*1.6,
+  }));
+  (function anim(){
+    cx.clearRect(0,0,cc.width,cc.height);
+    for(const p of pieces){
+      p.y+=p.speed;p.x+=p.drift;p.angle+=p.spin;
+      if(p.y>cc.height+20){p.y=-20;p.x=Math.random()*cc.width;}
+      cx.save();cx.translate(p.x+p.w/2,p.y+p.h/2);cx.rotate(p.angle);
+      cx.fillStyle=p.color;cx.fillRect(-p.w/2,-p.h/2,p.w,p.h);cx.restore();
+    }
+    requestAnimationFrame(anim);
+  })();
+}
+
+// ═══════════════════════════════════════════════════════════
+// MAIN LOOP
+// ═══════════════════════════════════════════════════════════
+function loop(t) {
+  ctx.clearRect(0,0,W,H);
+
+  if (gameState==='start') {
+    drawStartScreen(t);
+    requestAnimationFrame(loop);
+    return;
+  }
+
+  // Background
+  const bg=ctx.createLinearGradient(0,0,0,H);
+  bg.addColorStop(0,'#211828');bg.addColorStop(1,'#141018');
+  ctx.fillStyle=bg;ctx.fillRect(0,0,W,H);
+
+  if (!gameOver) { movePlayer(); moveNPCs(); }
+
+  // Painter order: rooms first
+  const sorted=[...ROOMS].sort((a,b)=>(a.gx+a.gy)-(b.gx+b.gy));
+  for(const r of sorted) drawRoom(r);
+  for(const d of DOORS)  drawDoor(d);
+
+  // Objects and characters interleaved by their gy position
+  drawObjects(t);
+  drawCharacters(t);
+  drawHUD();
+
+  requestAnimationFrame(loop);
+}
+
+// ═══════════════════════════════════════════════════════════
+// INIT
+// ═══════════════════════════════════════════════════════════
+updateUI();
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
